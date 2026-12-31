@@ -7,10 +7,14 @@ import re
 import requests
 
 from urllib.parse import urlparse
-from modules.config import DOWNLOADS_PATH, DOWNLOADS_RETRIES
+from modules.config import DOWNLOADS_PATH, DOWNLOADS_RETRIES, MAX_FILE_SIZE
 from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
+
+# Enable both runtimes if present (Docker image ships deno, local dev may
+# only have node). Missing runtimes are ignored by yt-dlp.
+YDL_JS_RUNTIMES = {'deno': {}, 'node': {}}
 
 
 # ==================================================================================
@@ -25,6 +29,7 @@ class PulledData:
     files: list[Media] = field(default_factory=list)
     caption: str = ""
     author: str = ""
+    title: str = ""
     error: str = None
 
 def clean_file(media: Media):
@@ -48,6 +53,8 @@ def get_short_video(url: str):
             'noplaylist': True,
             'socket_timeout': 30,
             'retries': DOWNLOADS_RETRIES,
+            'max_filesize': MAX_FILE_SIZE,
+            'js_runtimes': YDL_JS_RUNTIMES,
             'extractor_args': {'youtube': {'player_client': ['android_vr', 'ios', 'tv_downgraded', 'web_safari']}}
         }
 
@@ -85,6 +92,8 @@ def get_ytmusic(url: str):
             'noplaylist': True,
             'socket_timeout': 30,
             'retries': DOWNLOADS_RETRIES,
+            'max_filesize': MAX_FILE_SIZE,
+            'js_runtimes': YDL_JS_RUNTIMES,
             'extractor_args': {'youtube': {'player_client': ['web_music', 'tv_downgraded', 'ios', 'android']}},
             'postprocessors': [
                 {
@@ -116,7 +125,8 @@ def get_ytmusic(url: str):
             return PulledData(
                 files=[Media(path=file_path, type="audio")],
                 caption=title,
-                author=artist
+                author=artist,
+                title=title
             )
 
     except Exception as e:
@@ -255,3 +265,44 @@ def get_tiktok_post(url: str) -> PulledData:
         author=data.get("author", {}).get("nickname", "Unknown"),
         caption=data.get("title", "") or "Без опису",
     )
+
+
+# Generic yt-dlp fallback for any other supported site (YouTube, VK, SoundCloud, ...)
+def get_generic_media(url: str) -> PulledData:
+    logger.info(f"Fetching generic media: {url}")
+
+    ydl_opts = {
+        'format': 'best[height<=720]/best',
+        'outtmpl': f'{DOWNLOADS_PATH}{uuid.uuid4()}.%(ext)s',
+        'quiet': True,
+        'noplaylist': True,
+        'socket_timeout': 30,
+        'retries': DOWNLOADS_RETRIES,
+        'max_filesize': MAX_FILE_SIZE,
+        'js_runtimes': YDL_JS_RUNTIMES,
+    }
+
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            file_path = ydl.prepare_filename(info)
+
+            if not os.path.exists(file_path):
+                raise FileNotFoundError('File missing')
+
+            title = info.get('title') or "Без назви"
+            caption = info.get('description') or title
+            author = info.get('uploader') or info.get('uploader_id') or info.get('channel') or 'Unknown'
+            has_video = info.get('vcodec') not in (None, 'none')
+            media_type = "video" if has_video else "audio"
+
+            logger.info(f"Generic media download complete ({url})")
+            return PulledData(
+                files=[Media(path=file_path, type=media_type)],
+                caption=caption,
+                author=author,
+                title=title,
+            )
+    except Exception as e:
+        logger.error(f"Generic media download error {url}: {e}")
+        return PulledData(error=str(e))

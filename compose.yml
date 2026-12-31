@@ -1,6 +1,8 @@
 services:
   media-downloader-tgbot:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
     container_name: media-downloader-tgbot
     restart: unless-stopped
     shm_size: '1gb'

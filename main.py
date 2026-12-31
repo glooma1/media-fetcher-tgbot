@@ -1,5 +1,7 @@
 import asyncio
 import logging
+import os
+import re
 
 from aiogram import Bot, Dispatcher, html
 from aiogram.client.default import DefaultBotProperties
@@ -7,15 +9,23 @@ from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramEntityTooLarge
 from aiogram.types import (
     FSInputFile,
+    InputMediaAudio,
     InputMediaPhoto,
     InputMediaVideo,
     Message,
     URLInputFile,
 )
 
-from modules.config import BOT_TOKEN, DOWNLOADS_DELAY, DOWNLOADS_RETRIES
+from modules.config import (
+    BOT_TOKEN,
+    DOWNLOADS_DELAY,
+    DOWNLOADS_RETRIES,
+    MAX_FILE_SIZE,
+    MAX_FILE_SIZE_MB,
+)
 from modules.downloaders import (
     clean_file,
+    get_generic_media,
     get_ig_post,
     get_short_video,
     get_x_post_content,
@@ -59,6 +69,7 @@ DOWNLOADERS = {
     "x_post": get_x_post_content,
     "threads_post": get_threads_post,
     "tiktok": get_tiktok_post,
+    "generic": get_generic_media,
 }
 
 CONTENT_EMOJI = {
@@ -71,22 +82,24 @@ CONTENT_EMOJI = {
     "x_post": "𝕏",
     "threads_post": "🧵",
     "twitch_clip": "👾",
+    "generic": "🌐",
 }
+
+URL_REGEX = re.compile(r"https?://[^\s<>\"'\)\]]+")
 
 
 def extract_content_info(message: Message):
-    if not message.text:
+    text = message.text or message.caption or ""
+    urls = URL_REGEX.findall(text)
+    if not urls:
         return None
 
-    url = next((word for word in message.text.split() if "http" in word), None)
-    if not url:
-        return None
+    for url in urls:
+        for pattern, content_type in CONTENT_PATTERNS:
+            if pattern in url:
+                return {"url": url, "content_type": content_type}
 
-    for pattern, content_type in CONTENT_PATTERNS:
-        if pattern in url:
-            return {"url": url, "content_type": content_type}
-
-    return None
+    return {"url": urls[0], "content_type": "generic"}
 
 
 async def with_retries(processing_msg: Message, get_function, url: str):
@@ -159,6 +172,13 @@ async def send_media_group(message: Message, files, caption):
                     supports_streaming=True,
                 )
             )
+        elif media_file.type == "audio":
+            media_group.append(
+                InputMediaAudio(
+                    media=media,
+                    caption=item_caption,
+                )
+            )
         else:
             media_group.append(
                 InputMediaPhoto(
@@ -182,8 +202,13 @@ async def send_media_files(message: Message, files, final_text, audio_title, hea
         chunk = files[start:start + MEDIA_GROUP_SIZE]
         caption = final_text if start == 0 else None
 
-        if len(chunk) == 1:
-            await send_media_file(message, chunk[0], caption, audio_title, header, author)
+        if len(chunk) == 1 or any(f.type == "audio" for f in chunk):
+            for idx, media_file in enumerate(chunk):
+                await send_media_file(
+                    message, media_file,
+                    caption if idx == 0 else None,
+                    audio_title, header, author,
+                )
         else:
             await send_media_group(message, chunk, caption)
 
@@ -207,14 +232,27 @@ async def handle_download_request(message: Message, url: str, content_type: str)
 
     sender = message.from_user.username or message.from_user.full_name
     header = f"<b>@{html.quote(sender)}</b> — <a href='{url}'>{CONTENT_EMOJI.get(content_type, '')}🔗</a>"
-    author = html.quote(result.author)
-    caption = html.quote(result.caption[:800])
+    author = html.quote(result.author or "")
+    caption = html.quote((result.caption or "")[:800])
     final_text = f"{header}\n🎬 <b>{author}</b>\n<blockquote expandable>📝 {caption}\n</blockquote>"
+    audio_title = html.quote(result.title or result.caption or "")
 
     success = False
 
     try:
-        await send_media_files(message, result.files, final_text, caption, header, author)
+        oversized = [
+            f for f in result.files
+            if not f.is_remote and f.path and os.path.exists(f.path)
+            and os.path.getsize(f.path) > MAX_FILE_SIZE
+        ]
+        if oversized:
+            await processing_msg.edit_text(
+                f"❌ Файл завеликий (ліміт {MAX_FILE_SIZE_MB} МБ). "
+                "Спробуйте джерело з меншою якістю."
+            )
+            return
+
+        await send_media_files(message, result.files, final_text, audio_title, header, author)
 
         await processing_msg.delete()
         success = True
