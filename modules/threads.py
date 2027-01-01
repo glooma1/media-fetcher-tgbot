@@ -5,13 +5,11 @@
 import json
 import logging
 import re
-import uuid
 
 import requests
 from playwright.sync_api import sync_playwright
 
-from modules.config import DOWNLOADS_PATH
-from modules.downloaders import Media, PulledData
+from modules.downloaders import Media, PulledData, new_path
 
 logger = logging.getLogger(__name__)
 
@@ -180,8 +178,7 @@ def download_media_files(media_list: list) -> list:
         else:
             extension = "jpg"
 
-        file_name = f"{uuid.uuid4()}.{extension}"
-        file_path = f"{DOWNLOADS_PATH}{file_name}"
+        file_path = new_path(extension)
 
         with open(file_path, "wb") as f:
             f.write(response.content)

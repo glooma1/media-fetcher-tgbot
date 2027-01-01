@@ -5,16 +5,28 @@ import uuid
 import instaloader
 import re
 import requests
+import socket
+import ipaddress
 
 from urllib.parse import urlparse
 from modules.config import DOWNLOADS_PATH, DOWNLOADS_RETRIES, MAX_FILE_SIZE
 from dataclasses import dataclass, field
+from contextvars import ContextVar
 
 logger = logging.getLogger(__name__)
 
 # Enable both runtimes if present (Docker image ships deno, local dev may
 # only have node). Missing runtimes are ignored by yt-dlp.
 YDL_JS_RUNTIMES = {'deno': {}, 'node': {}}
+
+AUDIO_EXTENSIONS = {'mp3', 'm4a', 'opus', 'ogg', 'wav', 'flac', 'aac'}
+
+# Per-request temporary directory (set in main.py, copied into to_thread)
+download_dir: ContextVar[str] = ContextVar('download_dir', default=DOWNLOADS_PATH)
+
+
+def new_path(ext: str) -> str:
+    return os.path.join(download_dir.get(), f'{uuid.uuid4()}.{ext}')
 
 
 # ==================================================================================
@@ -31,6 +43,10 @@ class PulledData:
     author: str = ""
     title: str = ""
     error: str = None
+    retry: bool = True
+
+class Rejected(Exception):
+    """Permanent failure: retrying will not help."""
 
 def clean_file(media: Media):
     if not media.is_remote and media.path and os.path.exists(media.path):
@@ -42,13 +58,68 @@ def clean_file(media: Media):
 
 # ==================================================================================
 
+def run_ydl(url: str, opts: dict):
+    """Download a single item. Returns (info, file_path)."""
+    reasons = []
+
+    class YdlLogger:
+        def debug(self, msg):
+            if 'larger than max-filesize' in msg:
+                reasons.append(f'Файл завеликий (ліміт {MAX_FILE_SIZE // 1024 // 1024} МБ)')
+        info = warning = debug
+        def error(self, msg):
+            logger.error(msg)
+
+    def skip_live(info, *, incomplete=False):
+        if info.get('is_live'):
+            reasons.append('Прямі трансляції не підтримуються')
+            return reasons[-1]
+        return None
+
+    opts = {
+        **opts,
+        'logger': YdlLogger(),
+        'match_filter': skip_live,
+        'noplaylist': True,
+        # do not walk through playlists/channels
+        'extract_flat': 'in_playlist',
+    }
+
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        if info.get('_type') == 'playlist':
+            raise Rejected('Плейлисти та канали не підтримуються')
+
+        downloads = info.get('requested_downloads') or [{}]
+        file_path = downloads[0].get('filepath') or ydl.prepare_filename(info)
+
+    if reasons:
+        raise Rejected(reasons[0])
+    if not os.path.exists(file_path):
+        raise FileNotFoundError('File missing')
+
+    return info, file_path
+
+
+def is_public_url(url: str) -> bool:
+    """Basic SSRF guard. Does not cover redirects."""
+    try:
+        host = urlparse(url).hostname
+        addresses = socket.getaddrinfo(host, None)
+        return bool(host) and all(
+            ipaddress.ip_address(a[4][0].split('%')[0]).is_global for a in addresses
+        )
+    except (OSError, ValueError):
+        return False
+
+
 # Reels, Tiktok, Yt-shorts
 def get_short_video(url: str):
     logger.info(f"Fetching short video: {url}")
 
     ydl_opts = {
             'format': 'best[ext=mp4][vcodec^=avc1]/best[ext=mp4]/best',
-            'outtmpl': f'{DOWNLOADS_PATH}{uuid.uuid4()}.%(ext)s',
+            'outtmpl': new_path('%(ext)s'),
             'quiet': True,
             'noplaylist': True,
             'socket_timeout': 30,
@@ -59,27 +130,22 @@ def get_short_video(url: str):
         }
 
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            file_path = ydl.prepare_filename(info)
+        info, file_path = run_ydl(url, ydl_opts)
 
-            if not os.path.exists(file_path):
-                raise FileNotFoundError('File missing')
+        caption = info.get('description') or info.get('title') or "Без опису"
+        author = info.get('uploader') or info.get('uploader_id') or 'Unknown'
 
-            caption = info.get('description') or info.get('title') or "Без опису"
-            author = info.get('uploader') or info.get('uploader_id') or 'Unknown'
+        logger.info(f"Short video download complete ({url})")
 
-            logger.info(f"Short video download complete ({url})")
-
-            return PulledData(
-                files=[Media(path=file_path, type="video")],
-                caption=caption,
-                author=author
-            )
+        return PulledData(
+            files=[Media(path=file_path, type="video")],
+            caption=caption,
+            author=author
+        )
 
     except Exception as e:
         logger.error(f"Short video download error {url}: {e}")
-        return PulledData(error=str(e))
+        return PulledData(error=str(e), retry=not isinstance(e, Rejected))
 
 # Yt-music
 def get_ytmusic(url: str):
@@ -87,7 +153,7 @@ def get_ytmusic(url: str):
 
     ydl_opts = {
             'format': 'bestaudio/best',
-            'outtmpl': f'{DOWNLOADS_PATH}{uuid.uuid4()}.%(ext)s',
+            'outtmpl': new_path('%(ext)s'),
             'quiet': True,
             'noplaylist': True,
             'socket_timeout': 30,
@@ -108,30 +174,24 @@ def get_ytmusic(url: str):
         }
 
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
+        # file_path is the final .mp3 produced by the postprocessor
+        info, file_path = run_ydl(url, ydl_opts)
 
-            original_file_path = ydl.prepare_filename(info)
-            file_path = os.path.splitext(original_file_path)[0] + ".mp3"
+        title = info.get('track') or info.get('title') or "Unknown track"
+        artist = info.get('artist') or info.get('uploader') or info.get('uploader_id') or 'Unknown'
 
-            if not os.path.exists(file_path):
-                raise FileNotFoundError('File missing')
+        logger.info(f"Yt-music download complete ({url})")
 
-            title = info.get('track') or info.get('title') or "Unknown track"
-            artist = info.get('artist') or info.get('uploader') or info.get('uploader_id') or 'Unknown'
-
-            logger.info(f"Yt-music download complete ({url})")
-
-            return PulledData(
-                files=[Media(path=file_path, type="audio")],
-                caption=title,
-                author=artist,
-                title=title
-            )
+        return PulledData(
+            files=[Media(path=file_path, type="audio")],
+            caption=title,
+            author=artist,
+            title=title
+        )
 
     except Exception as e:
         logger.error(f"Yt-music downloading error {url}: {e}")
-        return PulledData(error=str(e))
+        return PulledData(error=str(e), retry=not isinstance(e, Rejected))
 
 # Instagram posts
 def get_ig_post(url: str):
@@ -163,7 +223,7 @@ def get_ig_post(url: str):
 
         downloaded_media = []
         for item in media_files:
-            file_path = f"{DOWNLOADS_PATH}{uuid.uuid4()}.{item['ext']}"
+            file_path = new_path(item['ext'])
             
             response = requests.get(item["url"], timeout=15)
             if response.status_code == 200:
@@ -271,11 +331,14 @@ def get_tiktok_post(url: str) -> PulledData:
 def get_generic_media(url: str) -> PulledData:
     logger.info(f"Fetching generic media: {url}")
 
+    if not is_public_url(url):
+        return PulledData(error="Це посилання недоступне", retry=False)
+
     ydl_opts = {
-        'format': 'best[height<=720]/best',
-        'outtmpl': f'{DOWNLOADS_PATH}{uuid.uuid4()}.%(ext)s',
+        'format': 'bv*[height<=720]+ba/b[height<=720]/bv*+ba/b',
+        'merge_output_format': 'mp4',
+        'outtmpl': new_path('%(ext)s'),
         'quiet': True,
-        'noplaylist': True,
         'socket_timeout': 30,
         'retries': DOWNLOADS_RETRIES,
         'max_filesize': MAX_FILE_SIZE,
@@ -283,26 +346,21 @@ def get_generic_media(url: str) -> PulledData:
     }
 
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            file_path = ydl.prepare_filename(info)
+        info, file_path = run_ydl(url, ydl_opts)
 
-            if not os.path.exists(file_path):
-                raise FileNotFoundError('File missing')
+        title = info.get('title') or "Без назви"
+        caption = info.get('description') or title
+        author = info.get('uploader') or info.get('uploader_id') or info.get('channel') or 'Unknown'
+        ext = os.path.splitext(file_path)[1].lstrip('.').lower()
+        is_audio = info.get('vcodec') == 'none' or ext in AUDIO_EXTENSIONS
 
-            title = info.get('title') or "Без назви"
-            caption = info.get('description') or title
-            author = info.get('uploader') or info.get('uploader_id') or info.get('channel') or 'Unknown'
-            has_video = info.get('vcodec') not in (None, 'none')
-            media_type = "video" if has_video else "audio"
-
-            logger.info(f"Generic media download complete ({url})")
-            return PulledData(
-                files=[Media(path=file_path, type=media_type)],
-                caption=caption,
-                author=author,
-                title=title,
-            )
+        logger.info(f"Generic media download complete ({url})")
+        return PulledData(
+            files=[Media(path=file_path, type="audio" if is_audio else "video")],
+            caption=caption,
+            author=author,
+            title=title,
+        )
     except Exception as e:
         logger.error(f"Generic media download error {url}: {e}")
-        return PulledData(error=str(e))
+        return PulledData(error=str(e), retry=not isinstance(e, Rejected))

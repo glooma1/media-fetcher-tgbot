@@ -2,6 +2,8 @@ import asyncio
 import logging
 import os
 import re
+import tempfile
+from urllib.parse import urlparse
 
 from aiogram import Bot, Dispatcher, html
 from aiogram.client.default import DefaultBotProperties
@@ -9,7 +11,6 @@ from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramEntityTooLarge
 from aiogram.types import (
     FSInputFile,
-    InputMediaAudio,
     InputMediaPhoto,
     InputMediaVideo,
     Message,
@@ -19,12 +20,13 @@ from aiogram.types import (
 from modules.config import (
     BOT_TOKEN,
     DOWNLOADS_DELAY,
+    DOWNLOADS_PATH,
     DOWNLOADS_RETRIES,
     MAX_FILE_SIZE,
     MAX_FILE_SIZE_MB,
 )
 from modules.downloaders import (
-    clean_file,
+    download_dir,
     get_generic_media,
     get_ig_post,
     get_short_video,
@@ -48,16 +50,18 @@ dp.include_router(llm_router)
 # ===========================================================================
 MEDIA_GROUP_SIZE = 10
 
+# (domain, path prefix, type); more specific entries go first
 CONTENT_PATTERNS = (
-    ("tiktok.com", "tiktok"),
-    ("youtube.com/shorts/", "youtube_shorts"),
-    ("instagram.com/reel/", "instagram_reels"),
-    ("instagram.com/p/", "instagram_post"),
-    ("x.com/", "x_post"),
-    ("twitter.com/", "x_post"),
-    ("music.youtube.com/", "youtube_music"),
-    ("threads.com/", "threads_post"),
-    ("twitch.tv/", "twitch_clip"),
+    ("tiktok.com", "/", "tiktok"),
+    ("music.youtube.com", "/", "youtube_music"),
+    ("youtube.com", "/shorts/", "youtube_shorts"),
+    ("instagram.com", "/reel/", "instagram_reels"),
+    ("instagram.com", "/p/", "instagram_post"),
+    ("x.com", "/", "x_post"),
+    ("twitter.com", "/", "x_post"),
+    ("threads.com", "/", "threads_post"),
+    ("threads.net", "/", "threads_post"),
+    ("twitch.tv", "/", "twitch_clip"),
 )
 
 DOWNLOADERS = {
@@ -85,21 +89,49 @@ CONTENT_EMOJI = {
     "generic": "🌐",
 }
 
-URL_REGEX = re.compile(r"https?://[^\s<>\"'\)\]]+")
+URL_REGEX = re.compile(r"https?://[^\s<>\"']+")
+ANSI_REGEX = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def clean_url(url: str) -> str:
+    """Strip trailing punctuation, keeping balanced brackets."""
+    while url:
+        last = url[-1]
+        if last in ".,;:!?" or (last == ")" and url.count("(") < url.count(")")) \
+                or (last == "]" and url.count("[") < url.count("]")):
+            url = url[:-1]
+        else:
+            break
+    return url
+
+
+def match_content_type(url: str):
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname or ""
+    except ValueError:
+        return None
+
+    for domain, prefix, content_type in CONTENT_PATTERNS:
+        if (host == domain or host.endswith("." + domain)) and parsed.path.startswith(prefix):
+            return content_type
+    return None
 
 
 def extract_content_info(message: Message):
     text = message.text or message.caption or ""
-    urls = URL_REGEX.findall(text)
-    if not urls:
-        return None
+    urls = [clean_url(url) for url in URL_REGEX.findall(text)]
 
     for url in urls:
-        for pattern, content_type in CONTENT_PATTERNS:
-            if pattern in url:
-                return {"url": url, "content_type": content_type}
+        content_type = match_content_type(url)
+        if content_type:
+            return {"url": url, "content_type": content_type}
 
-    return {"url": urls[0], "content_type": "generic"}
+    # Unknown sites: only when the text message is nothing but the link
+    if urls and message.text and message.text.strip() == urls[0]:
+        return {"url": urls[0], "content_type": "generic"}
+
+    return None
 
 
 async def with_retries(processing_msg: Message, get_function, url: str):
@@ -113,7 +145,7 @@ async def with_retries(processing_msg: Message, get_function, url: str):
 
         result = await asyncio.to_thread(get_function, url)
 
-        if not result.error:
+        if not result.error or not result.retry:
             return result
 
         logger.warning(f"Attempt {attempt}/{DOWNLOADS_RETRIES} unsuccessful ({url}): {result.error}")
@@ -172,13 +204,6 @@ async def send_media_group(message: Message, files, caption):
                     supports_streaming=True,
                 )
             )
-        elif media_file.type == "audio":
-            media_group.append(
-                InputMediaAudio(
-                    media=media,
-                    caption=item_caption,
-                )
-            )
         else:
             media_group.append(
                 InputMediaPhoto(
@@ -225,19 +250,35 @@ async def handle_download_request(message: Message, url: str, content_type: str)
         await processing_msg.edit_text("❌ Невідомий тип контенту.")
         return
 
+    # Everything downloaded for this request (incl. .part files) is removed on exit
+    with tempfile.TemporaryDirectory(dir=DOWNLOADS_PATH) as tmp:
+        token = download_dir.set(tmp)
+        try:
+            success = await process_download(message, processing_msg, downloader, url, content_type)
+        finally:
+            download_dir.reset(token)
+
+    # Delete the original only if it carried nothing but the link
+    if success and message.text and message.text.strip() == url:
+        try:
+            await message.delete()
+        except Exception as e:
+            logger.warning(f"Unable to delete message: {e}")
+
+
+async def process_download(message: Message, processing_msg: Message, downloader,
+                           url: str, content_type: str) -> bool:
     result = await with_retries(processing_msg, downloader, url)
     if result.error:
-        await processing_msg.edit_text(f"❌ Помилка під час завантаження: <blockquote expandable>{result.error}</blockquote>")
-        return
+        await processing_msg.edit_text(f"❌ Помилка під час завантаження: <blockquote expandable>{html.quote(ANSI_REGEX.sub('', result.error)[:1000])}</blockquote>")
+        return False
 
     sender = message.from_user.username or message.from_user.full_name
-    header = f"<b>@{html.quote(sender)}</b> — <a href='{url}'>{CONTENT_EMOJI.get(content_type, '')}🔗</a>"
-    author = html.quote(result.author or "")
+    header = f"<b>@{html.quote(sender)}</b> — <a href='{html.quote(url)}'>{CONTENT_EMOJI.get(content_type, '')}🔗</a>"
+    author = result.author or ""
     caption = html.quote((result.caption or "")[:800])
-    final_text = f"{header}\n🎬 <b>{author}</b>\n<blockquote expandable>📝 {caption}\n</blockquote>"
-    audio_title = html.quote(result.title or result.caption or "")
-
-    success = False
+    final_text = f"{header}\n🎬 <b>{html.quote(author)}</b>\n<blockquote expandable>📝 {caption}\n</blockquote>"
+    audio_title = result.title or result.caption or ""
 
     try:
         oversized = [
@@ -250,29 +291,21 @@ async def handle_download_request(message: Message, url: str, content_type: str)
                 f"❌ Файл завеликий (ліміт {MAX_FILE_SIZE_MB} МБ). "
                 "Спробуйте джерело з меншою якістю."
             )
-            return
+            return False
 
         await send_media_files(message, result.files, final_text, audio_title, header, author)
 
         await processing_msg.delete()
-        success = True
+        return True
 
     except TelegramEntityTooLarge:
         await processing_msg.edit_text("❌ Файл (один з файлів) завеликий")
-        
+
     except Exception as e:
         logger.error(f"Sending error: {e}")
-        await processing_msg.edit_text(f"❌ Сталася помилка: {e}")
+        await processing_msg.edit_text(f"❌ Сталася помилка: {html.quote(str(e))}")
 
-    finally:
-        for media_file in result.files:
-            clean_file(media_file)
-
-    if success:
-        try:
-            await message.delete()
-        except Exception as e:
-            logger.warning(f"Unable to delete message: {e}")
+    return False
 
 # ===========================================================================
 
